@@ -13,6 +13,7 @@ import { libcurlPath } from "@mercuryworkshop/libcurl-transport";
 import { baremuxPath } from "@mercuryworkshop/bare-mux/node";
 import { ChatModeration } from "./chat-moderation.js";
 import { ChatFeedback } from "./chat-feedback.js";
+import { SiteOwner } from "./site-owner.js";
 
 const publicPath = fileURLToPath(new URL("../public/", import.meta.url));
 
@@ -381,6 +382,20 @@ const httpCleanup = setInterval(() => {
 }, 12000);
 httpCleanup.unref();
 
+const siteOwnerFile = process.env.SITE_OWNER_FILE || join(
+  process.env.CHAT_MODERATION_FILE ? dirname(process.env.CHAT_MODERATION_FILE) : join(publicPath, "..", ".data"), "site-owner.json");
+const siteOwner = new SiteOwner({
+  file: siteOwnerFile,
+  auth: (token, id) => moderation.session(token, id),
+  online: uniqueOnlineUsers,
+  role: id => moderation.ownerDevices.has(id) ? "owner" : moderation.roleFor(id),
+  send: (id, packet, connection = null, exclude = null) => {
+    for (const socket of socketsForUser(id)) if ((!connection || socket === connection) && socket !== exclude) sendJson(socket, packet);
+  },
+});
+const siteOwnerSweep = setInterval(() => siteOwner.sweep(), 1000);
+siteOwnerSweep.unref();
+
 chatWss.on("connection", (ws, req) => {
   let requestedId = "";
   try {
@@ -410,6 +425,8 @@ chatWss.on("connection", (ws, req) => {
     limits: { fileBytes: MAX_FILE_BYTES },
     moderation: moderation.stateFor(client.id),
     feedbackTickets: true,
+    siteOwner: true,
+    siteAccess: siteOwner.stateFor(client.id),
   });
   sendFeedbackList(ws, client);
   broadcastPresence();
@@ -425,6 +442,14 @@ chatWss.on("connection", (ws, req) => {
     }
     if (!packet || typeof packet !== "object") return;
 
+    if (packet.type === "site_share") {
+      siteOwner.visitor(client.id, ws, packet);
+      return;
+    }
+    if (siteOwner.isBanned(client.id) && !["profile", "moderator_resume"].includes(packet.type)) {
+      sendJson(ws, { type: "site_access", ...siteOwner.stateFor(client.id) });
+      return;
+    }
     if (packet.type === "moderator_resume") {
       const session = moderation.session(packet.token, client.id);
       client.role = session ? session.role : "";
@@ -574,6 +599,7 @@ chatWss.on("connection", (ws, req) => {
 
   ws.on("close", () => {
     chatClients.delete(ws);
+    siteOwner.disconnect(client.id, ws, socketsForUser(client.id).length === 0);
     broadcastPresence();
   });
   ws.on("error", () => {});
@@ -666,6 +692,15 @@ function moderatorBody(request) {
   } catch { return null; }
 }
 
+for (const route of ["list", "action"]) fastify.post(`/chat/http/owner/${route}`, { bodyLimit: 120000 }, async (request, reply) => {
+  const data = moderatorBody(request);
+  if (!data) return reply.code(400).send({ ok: false, error: "Invalid request." });
+  const id = cleanUserId(data.id), token = String(data.token || "");
+  const result = route === "list" ? siteOwner.list(token, id) : siteOwner.action(token, id, data);
+  if (result.error) return reply.code(result.status).send({ ok: false, error: result.error });
+  return { ok: true, ...result };
+});
+
 fastify.post("/chat/http/mod/login", { bodyLimit: 2048 }, async (request, reply) => {
   const data = moderatorBody(request);
   if (!data) return reply.code(400).send({ ok: false, error: "Invalid request." });
@@ -691,7 +726,10 @@ fastify.post("/chat/http/mod/list", { bodyLimit: 2048 }, async (request, reply) 
 
 fastify.post("/chat/http/mod/logout", { bodyLimit: 2048 }, async (request, reply) => {
   const data = moderatorBody(request);
-  if (data) moderation.tokens.delete(String(data.token || ""));
+  if (data) {
+    siteOwner.logout(String(data.token || ""));
+    moderation.tokens.delete(String(data.token || ""));
+  }
   return { ok: true };
 });
 
@@ -847,6 +885,7 @@ process.on("SIGTERM", shutdown);
 function shutdown() {
   console.log("SIGTERM signal received: closing HTTP server");
   clearInterval(httpCleanup);
+  clearInterval(siteOwnerSweep);
   for (const session of httpSessions.values()) closeHttpSession(session);
   try {
     chatWss.close();
@@ -858,7 +897,9 @@ function shutdown() {
 let port = parseInt(process.env.PORT || "");
 if (isNaN(port)) port = 8080;
 
-fastify.listen({
+export { fastify, chatWss, moderation, siteOwner };
+
+if (process.env.NODE_ENV !== "test") fastify.listen({
   port,
   host: "0.0.0.0",
 });
