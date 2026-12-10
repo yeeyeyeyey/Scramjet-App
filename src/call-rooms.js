@@ -6,7 +6,7 @@ const token = () => randomBytes(24).toString('base64url');
 // Rooms authorize membership and signaling. Actual media goes directly between
 // consenting participants using WebRTC; this server never receives or records it.
 export class CallRooms {
-  constructor({ send, sockets, profile, restricted, clock = Date.now, maxMembers = 6 }) {
+  constructor({ send, sockets, profile, restricted, clock = Date.now, maxMembers = 8 }) {
     Object.assign(this, { send, sockets, profile, restricted, clock, maxMembers });
     this.rooms = new Map(); this.occupied = new Map(); this.rates = new Map();
   }

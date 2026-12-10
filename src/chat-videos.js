@@ -9,9 +9,9 @@ const failure = (message, status) => Object.assign(new Error(message), { status 
 const equal = (a, b) => typeof a === 'string' && typeof b === 'string' && KEY.test(b) && a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 
 export class ChatVideos {
-  constructor({ directory, maxBytes = 20 * 1024 * 1024, clock = Date.now } = {}) {
+  constructor({ directory, maxBytes = 20 * 1024 * 1024, maxStorage = 256 * 1024 * 1024, maxPersonal = 60 * 1024 * 1024, clock = Date.now } = {}) {
     Object.assign(this, { directory, maxBytes, clock });
-    this.records = new Map(); this.maxStorage = 256 * 1024 * 1024;
+    this.records = new Map(); this.maxStorage = maxStorage; this.maxPersonal = maxPersonal;
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     this.index = join(directory, 'videos.json');
     try {
@@ -34,14 +34,14 @@ export class ChatVideos {
   upload(ownerId, name, type, body) {
     this.cleanup(); type = String(type || '').toLowerCase();
     if (!TYPES.has(type)) throw failure('Choose an MP4, WebM, or MOV video.', 415);
-    if (!Buffer.isBuffer(body) || body.length < 12 || body.length > this.maxBytes) throw failure('Videos must be between 12 bytes and 20 MB.', 413);
+    if (!Buffer.isBuffer(body) || body.length < 12 || body.length > this.maxBytes) throw failure(`Videos must be between 12 bytes and ${Math.round(this.maxBytes/1024/1024)} MB.`, 413);
     const webm = body.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
     const mp4 = ['ftyp', 'moov', 'mdat', 'wide'].includes(body.toString('ascii', 4, 8));
     if (type === 'video/webm' ? !webm : !mp4) throw failure('That file does not match its video format.', 415);
     let total = 0, personal = 0;
     for (const row of this.records.values()) { total += row.size; if (row.ownerId === ownerId) personal += row.size; }
     if (this.records.size >= 400 || total + body.length > this.maxStorage) throw failure('Video storage is full. Try again later.', 507);
-    if (personal + body.length > 60 * 1024 * 1024) throw failure('This profile has reached its video storage limit. Try again later.', 429);
+    if (personal + body.length > this.maxPersonal) throw failure('This profile has reached its video storage limit. Try again later.', 429);
     const id = randomBytes(16).toString('hex');
     const row = { id, key: randomBytes(24).toString('base64url'), ownerId, name: String(name || 'video').replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, '_').slice(0, 100),
       type, size: body.length, claimed: false, expires: this.clock() + 10 * 60000 };
@@ -64,6 +64,12 @@ export class ChatVideos {
     if (!ID.test(id || '') || !KEY.test(key || '')) return null;
     const row = this.records.get(id);
     return row && row.expires > this.clock() && equal(row.key, key) && existsSync(this.path(id)) ? row : null;
+  }
+  remove(id, ownerId) {
+    const row=this.records.get(id);if(!row||row.ownerId!==ownerId)return false;
+    this.records.delete(id);try{this.save();}catch{this.records.set(id,row);return false;}
+    try{unlinkSync(this.path(id));}catch{}
+    return true;
   }
   range(row, header) {
     if (!header) return { start: 0, end: row.size - 1, partial: false };

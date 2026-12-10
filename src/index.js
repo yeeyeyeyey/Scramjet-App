@@ -16,6 +16,7 @@ import { ChatFeedback } from "./chat-feedback.js";
 import { SiteOwner } from "./site-owner.js";
 import { CallRooms } from "./call-rooms.js";
 import { ChatVideos } from "./chat-videos.js";
+import { SiteMedia } from "./site-media.js";
 
 const publicPath = fileURLToPath(new URL("../public/", import.meta.url));
 
@@ -403,10 +404,19 @@ const chatVideos = new ChatVideos({ directory: process.env.CHAT_VIDEO_DIR || joi
 const callRooms = new CallRooms({
   send: sendJson, sockets: socketsForUser,
   profile: id => { const client = [...chatClients.values()].find(c => c.id === id); return { id, name: client?.name || "Guest", avatar: client?.avatar || "" }; },
-  restricted: id => moderation.isRestricted(id) || siteOwner.isBanned(id),
+  restricted: id => moderation.isRestricted(id) || siteOwner.isBanned(id) || siteMedia.isTimedOut(id),
 });
-const siteOwnerSweep = setInterval(() => { siteOwner.sweep(); callRooms.sweep(); }, 1000);
-const videoCleanup = setInterval(() => { try { chatVideos.cleanup(); } catch (error) { console.error("Video cleanup failed:", error.message); } }, 60000);
+const broadcastVideos = new ChatVideos({directory:join(chatVideos.directory,"site-broadcasts"),maxBytes:50*1024*1024,maxStorage:256*1024*1024,maxPersonal:150*1024*1024});
+const siteMedia = new SiteMedia({
+  file:process.env.SITE_MEDIA_FILE || join(dirname(siteOwnerFile),"site-media.json"), videos:broadcastVideos,
+  auth:(token,id)=>moderation.session(token,id),online:uniqueOnlineUsers,
+  role:id=>moderation.ownerDevices.has(id)?"owner":moderation.roleFor(id),
+  restricted:id=>moderation.isRestricted(id)||siteOwner.isBanned(id),
+  onRestrict:id=>{callRooms.removeUser(id,"Website access is temporarily paused.");siteOwner.endForUser(id,"Website access is temporarily paused.");},
+  send:(id,packet,connection=null)=>{for(const socket of socketsForUser(id))if(!connection||socket===connection)sendJson(socket,packet);},
+});
+const siteOwnerSweep = setInterval(() => { siteOwner.sweep(); callRooms.sweep(); siteMedia.sweep(); }, 1000);
+const videoCleanup = setInterval(() => { try { chatVideos.cleanup(); broadcastVideos.cleanup(); } catch (error) { console.error("Video cleanup failed:", error.message); } }, 60000);
 videoCleanup.unref();
 siteOwnerSweep.unref();
 
@@ -447,6 +457,7 @@ chatWss.on("connection", (ws, req) => {
     feedbackTickets: true,
     siteOwner: true,
     siteAccess: siteOwner.stateFor(client.id),
+    siteMedia:{version:2,...siteMedia.stateFor(client.id)},
   });
   sendFeedbackList(ws, client);
   broadcastPresence();
@@ -467,8 +478,13 @@ chatWss.on("connection", (ws, req) => {
       return;
     }
     if (packet.type === "site_share") {
+      if(siteMedia.visitor(client.id,ws,packet))return;
+      if(siteMedia.isTimedOut(client.id)){sendJson(ws,{type:"site_timeout",...siteMedia.stateFor(client.id)});return;}
       siteOwner.visitor(client.id, ws, packet);
       return;
+    }
+    if(siteMedia.isTimedOut(client.id)&&!["profile","moderator_resume"].includes(packet.type)){
+      sendJson(ws,{type:"site_timeout",...siteMedia.stateFor(client.id)});return;
     }
     if (siteOwner.isBanned(client.id) && !["profile", "moderator_resume"].includes(packet.type)) {
       sendJson(ws, { type: "site_access", ...siteOwner.stateFor(client.id) });
@@ -630,6 +646,7 @@ chatWss.on("connection", (ws, req) => {
     uploadTokens.delete(client.uploadToken);
     callRooms.disconnect(client.id, ws);
     siteOwner.disconnect(client.id, ws, socketsForUser(client.id).length === 0);
+    siteMedia.disconnect(client.id,ws);
     broadcastPresence();
   });
   ws.on("error", () => {});
@@ -649,7 +666,7 @@ const fastify = Fastify({
           // Public chat uses no cookies; text/plain POSTs avoid iPad preflights.
           res.setHeader("Access-Control-Allow-Origin", "*");
           res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS");
-          res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Chat-Upload-Token, X-Video-Type, X-Video-Name, Range");
+          res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Chat-Upload-Token, X-Video-Type, X-Video-Name, X-Site-User-Id, X-Site-Admin-Token, Range");
           res.setHeader("Cache-Control", "no-store, max-age=0");
         }
         handler(req, res);
@@ -675,6 +692,13 @@ const fastify = Fastify({
         socket.end();
       });
   },
+});
+
+fastify.addHook('preHandler',async(request,reply)=>{
+  const route=String(request.raw.url||'').split('?')[0];
+  if(route.startsWith('/chat/http/mod/')&&!route.endsWith('/logout')){
+    const data=moderatorBody(request);if(data&&siteMedia.isTimedOut(cleanUserId(data.id)))return reply.code(403).send({ok:false,error:'Website access is temporarily paused.'});
+  }
 });
 
 fastify.register(fastifyStatic, {
@@ -710,6 +734,8 @@ fastify.get("/chat/status", async () => ({
   callsVersion: 2,
   groupCalls: true,
   maxCallMembers: callRooms.maxMembers,
+  siteMediaVersion:2,
+  maxBroadcastVideoBytes:broadcastVideos.maxBytes,
   videoUploads: true,
   maxVideoBytes: chatVideos.maxBytes,
   httpsFallback: true,
@@ -719,7 +745,7 @@ fastify.get("/chat/status", async () => ({
 }));
 
 fastify.options("/chat/http/*", async (request, reply) => reply.code(204).send());
-fastify.addContentTypeParser("application/octet-stream", { parseAs: "buffer", bodyLimit: chatVideos.maxBytes }, (request, body, done) => done(null, body));
+fastify.addContentTypeParser("application/octet-stream", { parseAs: "buffer", bodyLimit: broadcastVideos.maxBytes }, (request, body, done) => done(null, body));
 function releaseVideoUpload(request) {
   if (!request.videoUploadSlot) return;
   request.videoUploadSlot = false; activeVideoUploads = Math.max(0, activeVideoUploads - 1);
@@ -732,7 +758,7 @@ fastify.post("/chat/http/videos", {
   onRequest: async (request, reply) => {
     const entry = uploadTokens.get(String(request.headers["x-chat-upload-token"] || ""));
     if (!entry || entry.ws.readyState !== WebSocket.OPEN) return reply.code(401).send({ ok: false, error: "Reconnect to Chat before uploading a video." });
-    if (moderation.isRestricted(entry.client.id) || siteOwner.isBanned(entry.client.id)) return reply.code(403).send({ ok: false, error: "Video uploads are unavailable for this profile." });
+    if (moderation.isRestricted(entry.client.id) || siteOwner.isBanned(entry.client.id) || siteMedia.isTimedOut(entry.client.id)) return reply.code(403).send({ ok: false, error: "Video uploads are unavailable for this profile." });
     const now = Date.now(); entry.client.uploads = entry.client.uploads.filter(t => now - t < 60000);
     if (entry.client.uploads.length >= 4) return reply.code(429).send({ ok: false, error: "Wait a minute before uploading another video." });
     if (activeVideoUploads >= 4 || entry.client.uploading) return reply.code(429).header("Retry-After", "3").send({ ok: false, error: "Another video is uploading. Try again shortly." });
@@ -767,6 +793,35 @@ function moderatorBody(request) {
     return data && typeof data === "object" && !Array.isArray(data) ? data : null;
   } catch { return null; }
 }
+
+fastify.post('/chat/http/site-media',{bodyLimit:120000},async(request,reply)=>{
+  const data=moderatorBody(request);if(!data)return reply.code(400).send({ok:false,error:'Invalid request.'});
+  const result=siteMedia.action(String(data.token||''),cleanUserId(data.id),data);
+  return result.error?reply.code(result.status).send({ok:false,error:result.error}):{ok:true,...result};
+});
+let activeBroadcastUpload=false;
+const releaseBroadcastUpload=request=>{if(request.broadcastUploadSlot){request.broadcastUploadSlot=false;activeBroadcastUpload=false;}};
+fastify.post('/chat/http/site-media/videos',{
+  bodyLimit:broadcastVideos.maxBytes,onResponse:async request=>releaseBroadcastUpload(request),onError:async request=>releaseBroadcastUpload(request),
+  onRequest:async(request,reply)=>{
+    const id=cleanUserId(request.headers['x-site-user-id']),token=String(request.headers['x-site-admin-token']||'');
+    if(!siteMedia.moderator(token,id))return reply.code(403).send({ok:false,error:'Admin login required.'});
+    if(activeBroadcastUpload||!siteMedia.limit('video-upload:'+token,3,60000))return reply.code(429).send({ok:false,error:'Wait before uploading another broadcast.'});
+    activeBroadcastUpload=true;request.broadcastUploadSlot=true;request.broadcastOwnerId=id;
+    request.raw.once('close',()=>{if(!request.raw.complete)releaseBroadcastUpload(request);});
+  },
+},async(request,reply)=>{
+  try{let name='Broadcast video';try{name=decodeURIComponent(String(request.headers['x-video-name']||name));}catch{}
+    const attachment=broadcastVideos.upload(request.broadcastOwnerId,name,String(request.headers['x-video-type']||''),request.body);return{ok:true,attachment};
+  }catch(error){return reply.code(error.status||503).send({ok:false,error:error.status?error.message:'The broadcast video could not be saved.'});}
+});
+fastify.route({method:['GET','HEAD'],url:'/chat/http/site-media/videos/:id',handler:async(request,reply)=>{
+  const row=broadcastVideos.get(String(request.params.id||''),String(request.query?.key||''));if(!row)return reply.code(404).send({ok:false,error:'Broadcast video ended or unavailable.'});
+  const range=broadcastVideos.range(row,request.headers.range);if(!range)return reply.code(416).header('Content-Range',`bytes */${row.size}`).send();
+  reply.header('Accept-Ranges','bytes').header('Content-Type',row.type).header('X-Content-Type-Options','nosniff').header('Cross-Origin-Resource-Policy','cross-origin').header('Content-Length',range.end-range.start+1);
+  if(range.partial)reply.code(206).header('Content-Range',`bytes ${range.start}-${range.end}/${row.size}`);
+  return request.method==='HEAD'?reply.send():reply.send(broadcastVideos.stream(row.id,range));
+}});
 
 for (const route of ["list", "action"]) fastify.post(`/chat/http/owner/${route}`, { bodyLimit: 120000 }, async (request, reply) => {
   const data = moderatorBody(request);
@@ -976,7 +1031,7 @@ function shutdown() {
 let port = parseInt(process.env.PORT || "");
 if (isNaN(port)) port = 8080;
 
-export { fastify, chatWss, moderation, siteOwner, callRooms, chatVideos };
+export { fastify, chatWss, moderation, siteOwner, callRooms, chatVideos, siteMedia, broadcastVideos };
 
 if (process.env.NODE_ENV !== "test") fastify.listen({
   port,
